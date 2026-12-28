@@ -1,8 +1,8 @@
 # Juniper backend
 
-> **Showing works on two real EX2300-C-12P. Changing is a starting point, done on a virtual Juniper only.** Reading and configuring ran against a vQFX (Junos 19.4R1) with
+> **Showing works on two real EX2300-C-12P and one EX3400-24P. Changing is a starting point, done on a virtual Juniper only.** Reading and configuring ran against a vQFX (Junos 19.4R1) with
 > working ports, the configuration side also through a UniFi Network 10.6.109 lab controller. The two EX2300-C-12P ran in dry run
-> (below). Field names may differ on other models and releases. Start in dry run, on a switch whose
+> and the EX3400-24P read-only (below). Field names may differ on other models and releases. Start in dry run, on a switch whose
 > loss you can afford and that you can reach over its console, and report what you see.
 
 `DEVICE_BACKEND=junos` puts a Juniper EX or QFX behind the controller, over NETCONF. It needs the ELS command line
@@ -38,6 +38,9 @@ port can cut off its own access.
 `ge-0/0/0` is UniFi port 1. The other settings are in `docs/deploy.md`. With `JUNOS_APPLY=0` the agent logs what it would
 change and changes nothing. Set `1` once that is what you expect.
 
+With `JUNOS_READ_ONLY=1` the agent only ever shows the switch (`JUNOS_APPLY` and `JUNOS_ALLOW_REBOOT` must be `0`): UniFi is not offered VLANs or
+spanning tree, and Reset Stats and Restart do nothing.
+
 After an adoption the controller's first config is held until it matches the switch, and with `CONTROLLER_URL` set the
 agent writes the switch's port settings into the controller so that it does (`docs/seed.md`). A port that is on but in no
 VLAN has no equivalent in UniFi and must be set by hand on one side.
@@ -69,8 +72,23 @@ VSTP the agent leaves spanning tree alone. A setting that comes from a group or 
 the port: the change is then not confirmed, and Junos undoes it.
 
 Not translated, and logged where the controller asks for it: forced speed, link aggregation, mirroring, spanning
-tree off altogether. Not claimed, so the controller does not offer them: PoE, isolation, storm control, IGMP and DHCP
+tree off altogether. PoE is only shown, with `JUNOS_POE=1`
+(below). Not claimed, so the controller does not offer them: isolation, storm control, IGMP and DHCP
 snooping, egress limits, 802.1X, routing, ACLs.
+
+## PoE
+
+`JUNOS_POE=1` shows each port's PoE state, class and watts, and the switch's budget. UniFi then also offers PoE Off and Power
+Cycle, and cannot leave them out. **They do nothing**: that is why it is off by default.
+
+## Link aggregation
+
+An aggregated interface (`ae0`) is shown on its member ports, with what LACP says of each: `ae0` is UniFi's aggregation 1.
+Its clients are on its lowest port, its VLANs and spanning-tree state on every member. It is never changed: unless
+`JUNOS_READ_ONLY=1`, a config for a member port is not applied, so leave those ports out of `JUNOS_PORTS`.
+
+UniFi Network 11.1.65 marked the member ports but did not list the aggregation. The likely reason is that the controller
+computes this from its own port settings, so it shows only what was configured in UniFi (`docs/cisco.md`).
 
 ## Applying
 
@@ -112,6 +130,10 @@ On two physical EX2300-C-12P, Junos 18.2R3-S2.9 and 20.4R3-S2.6, in dry run (`JU
 UniFi Network 11.2.51, each behind a UniFi switch: adoption; reading the ports (copper and SFP+), clients and LLDP neighbours;
 seeding the controller from the switch; and the switch drawn on its parent's port once `service_mac` was sent.
 
-Not proven: any change on a physical switch; that BPDU guard cuts the link (the vQFX reported the error and left the port up);
+On a physical EX3400-24P, Junos 24.4R1-S3.6, with `JUNOS_READ_ONLY=1` and `JUNOS_POE=1`, through UniFi OS Server 6.0.24 with
+UniFi Network 11.1.65: PoE and watts per port; port speeds; and the members of link aggregations marked. The VLAN columns showed
+UniFi's defaults, as expected when it is offered no VLANs.
+
+Not proven: any change on a physical switch; static aggregations on a physical switch; that BPDU guard cuts the link (the vQFX reported the error and left the port up);
 half duplex, and changes on copper ports or on Junos releases other than 19.4. Versions up to 0.12.0 showed no spanning-tree role or state on
 any port, because this Junos names those fields differently.

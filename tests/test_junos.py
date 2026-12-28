@@ -207,6 +207,27 @@ class PushTest(unittest.TestCase):
                           "<rstp><interface><name>ge-0/0/0</name></interface></rstp>")
         self.assertIs(self.b.apply(cfg()), True)
 
+    def test_read_only_sends_nothing_that_changes_the_switch(self):
+        self.answers.update({"get-poe-interface": reply(
+            "<interface-information><interface-name>ge-0/0/0</interface-name><interface-enabled>Enabled</interface-enabled>"
+            "<interface-status>ON</interface-status><interface-power>3.8W</interface-power><interface-class>3</interface-class>"
+            "</interface-information>"), "get-poe-controller": reply(
+            "<controller-information><controller-maxpower>370W</controller-maxpower></controller-information>")})
+        with mock.patch.dict(os.environ, {"JUNOS_READ_ONLY": "1", "JUNOS_POE": "1", "JUNOS_ALLOW_REBOOT": "1"}):
+            b = junos.JunosBackend(self.dir)
+        b._session = lambda: FakeSession(self.answers, self.sent)
+        self.assertEqual((b.features, b.apply_enabled), (frozenset({"device-ssh"}), False))
+        b.read_state()
+        self.assertEqual((b.poe_status()[1]["poe_power"], b.poe_ports(), b.poe_budget()), ("3.80", {1: 1}, 370))
+        self.assertIs(b.apply(cfg()), True)
+        self.assertIs(b.push(None, None), False)
+        self.assertIs(b.reboot({}), False)
+        self.assertIs(b.set_poe_mode(1, "off"), False)
+        b.power_cycle(1)
+        b.clear_counters(None)
+        self.assertTrue(self.sent)
+        self.assertFalse([x for x in self.sent if not x.startswith("<get-")])
+
     def test_reset_stats(self):
         self.b.clear_counters(1)
         self.b.clear_counters(None)
@@ -338,6 +359,60 @@ ge-0/0/0
              "</lldp-neighbor-information>")
         self.assertEqual([(x["chassis_id"], x["local_port_idx"], x["port_id"]) for x in
                           junos.neighbours(reply(n), ["ge-0/0/0"])], [("02:00:00:00:00:CC", 1, "Port 5")])
+
+    def test_an_auto_negotiated_speed(self):
+        """An EX3400 (24.4R1) says "Auto" and has the speed under its negotiation."""
+        xml = ("<physical-interface><name>ge-0/0/0</name><oper-status>up</oper-status><speed>Auto</speed>"
+               "<ethernet-autonegotiation><local-info><local-link-speed>100 Mbps</local-link-speed></local-info></ethernet-autonegotiation>"
+               "</physical-interface>")
+        self.assertEqual(junos.rows(["ge-0/0/0"], reply(xml), reply(""), reply(""), {})[0]["speed"], 100)
+
+    def test_link_aggregation(self):
+        """The shape an EX3400 (24.4R1) gave: ae0 in the MAC table and spanning tree, its members in neither."""
+        def port(name, ae):
+            return (f"<physical-interface><name>{name}</name><oper-status>up</oper-status><speed>1000mbps</speed><logical-interface>"
+                    f"<address-family><ae-bundle-name>{ae}.0</ae-bundle-name></address-family></logical-interface></physical-interface>")
+        ports = ["ge-0/0/0", "ge-0/0/1", "ge-0/0/2", "ge-0/0/3"]
+        interfaces = reply(port(ports[1], "ae0") + port(ports[2], "ae0") + port(ports[3], "ae1"))
+        macs = reply("<l2ng-mac-entry><l2ng-l2-mac-vlan-name>office</l2ng-l2-mac-vlan-name><l2ng-l2-mac-address>02:00:00:00:00:01"
+                     "</l2ng-l2-mac-address><l2ng-l2-mac-logical-interface>ae0.0</l2ng-l2-mac-logical-interface></l2ng-mac-entry>")
+        stp = reply("<e><interface-name>ae0</interface-name><port-state>FWD</port-state><port-role>DESG</port-role></e>")
+        lacp = reply("<lacp-interface-information><lag-lacp-header><aggregate-name>ae0</aggregate-name></lag-lacp-header>"
+                     "<lag-lacp-protocol><name>ge-0/0/1</name><lacp-mux-state>Collecting distributing</lacp-mux-state></lag-lacp-protocol>"
+                     "<lag-lacp-protocol><name>ge-0/0/2</name><lacp-mux-state>Detached</lacp-mux-state></lag-lacp-protocol>"
+                     "</lacp-interface-information>")
+        _, a, b, static = junos.rows(ports, interfaces, macs, stp, {"office": 20}, lacp)
+        self.assertEqual((a["lag_idx"], a["aggregate_num_ports"], b["lag_idx"], b["aggregated_by"]), (1, 2, 1, 2))
+        self.assertEqual([(s["member_port"], s["active"]) for s in a["lacp_state"]], [(2, True), (3, False)])
+        self.assertEqual(([m["vlan"] for m in a["mac_table"]], b["mac_table"]), ([20], []))
+        self.assertEqual((a["stp_state"], b["stp_state"]), ("forwarding", "forwarding"))
+        self.assertEqual(static["lag_idx"], 2)
+        self.assertNotIn("lacp_state", static)
+
+    def test_a_member_has_the_vlans_of_its_aggregation(self):
+        member = "<interface><name>ge-0/0/0</name><ether-options><ieee-802.3ad><bundle>ae0</bundle></ieee-802.3ad></ether-options></interface>"
+        root = conf(member + switched("ae0", "20", "trunk"))
+        shown = junos.config(root, ["ge-0/0/0"], read_only=True)
+        self.assertEqual((shown.ports[1].tagged, shown.ports[1].odd), (frozenset({20}), ""))
+        live = junos.config(root, ["ge-0/0/0"])
+        self.assertIn("link aggregation ae0", live.ports[1].odd)
+        with self.assertRaisesRegex(ValueError, "link aggregation ae0"):
+            junos.commands(live._replace(ports={1: Port()}), live, root, ["ge-0/0/0"])
+
+    def test_poe(self):
+        def port(name, enabled, status, watts, kind, limit="15.4W", pairs="2P/AT"):
+            return (f"<interface-information><interface-name>{name}</interface-name><interface-enabled>{enabled}</interface-enabled>"
+                    f"<interface-status>{status}</interface-status><interface-fourpair-enabled>{pairs}</interface-fourpair-enabled>"
+                    f"<interface-power-limit>{limit}</interface-power-limit><interface-power>{watts}</interface-power>"
+                    f"<interface-class>{kind}</interface-class></interface-information>")
+        found, caps, budget = junos.power(["ge-0/0/0", "ge-0/0/1", "ge-0/0/2"], reply(
+            port("ge-0/0/0", "Enabled", "ON", "9.4W", " 4 ") + port("ge-0/0/1", "Disabled", "Disabled", "0.0W", "not-applicable", "0.0W")
+            + port("ge-0/0/2", "Enabled", "OFF", "0.0W", "not-applicable", pairs="") + port("ge-0/0/9", "Enabled", "ON", "3W", "3")),
+            reply("<controller-information><controller-maxpower>370W</controller-maxpower></controller-information>"))
+        self.assertEqual(found[1], {"poe_mode": "auto", "poe_enable": True, "poe_good": True, "poe_class": "Class 4", "poe_power": "9.40"})
+        self.assertEqual([(found[i]["poe_mode"], found[i]["poe_enable"], found[i]["poe_class"]) for i in (2, 3)],
+                         [("off", False, "Unknown"), ("auto", False, "Unknown")])
+        self.assertEqual((caps, budget), ({1: 3, 2: 3, 3: 1}, 370))
 
     def test_live_ports(self):
         """The fields as a vQFX with working ports sent them: a loop between two ports, BPDU guard on one."""

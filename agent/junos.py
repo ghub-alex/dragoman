@@ -23,9 +23,11 @@ from xml.sax.saxutils import escape
 import asyncssh
 
 import frontports
+import backend
 import polled
 import portcfg
 import webread
+from cisco_lagmirror import annotate
 from polled import PolledBackend
 
 log = logging.getLogger("dragoman.junos")
@@ -34,6 +36,7 @@ END = "]]>]]>"                    # NETCONF 1.0 message separator
 SSH_TIMEOUT, RPC_TIMEOUT, COMMIT_TIMEOUT = 20, 60, 180
 MARGIN = 15                       # seconds before Junos undoes a commit in which it is no longer confirmed
 UNDO_TIME = 120                   # seconds Junos may take to undo it (a vQFX took one minute longer than asked)
+AF_MOST = 15.4      # watts an 802.3af port gives at most
 READ_EVERY = 30                   # seconds: a small EX answers these reads slowly
 # Switches whose Junos has the older, non-ELS command line (port-mode, ethernet-switching-options).
 OLD = re.compile(r"ex(2200|3200|3300|4200|4500|4550|6210|82\d\d)", re.I)
@@ -51,7 +54,9 @@ STATE = {
     "stp": "<get-stp-interface-information/>",
     "uptime": "<get-system-uptime-information/>",
     "engine": "<get-route-engine-information/>",
+    "lacp": "<get-lacp-interface-information/>",
 }
+POE = {"poe": "<get-poe-interface-information/>", "poe-controller": "<get-poe-controller-information/>"}   # JUNOS_POE
 
 
 class RpcError(ValueError):
@@ -130,8 +135,13 @@ def other_stp(cfg):
     return next((p for p in ("mstp", "vstp") if cfg.find(f"protocols/{p}") is not None), None)
 
 
-def config(root, ports):
-    """The switch's configuration as a portcfg.Config."""
+def bundle(i):
+    """The aggregated interface a configured interface is a member of, or ""."""
+    return next((text(o, "ieee-802.3ad/bundle") for o in i if o.find("ieee-802.3ad/bundle") is not None), "")
+
+def config(root, ports, read_only=False):
+    """The switch's configuration as a portcfg.Config. A member of a link aggregation has the VLANs of its aggregated
+    interface; unless the agent only reads, it is marked as one the agent does not manage."""
     cfg = root.find(".//configuration")
     if cfg is None:
         raise ValueError("no configuration in the answer (does the login's class allow `view-configuration`?)")
@@ -140,7 +150,9 @@ def config(root, ports):
     out = {}
     for idx, name in enumerate(ports, start=1):
         i = found.get(name)
-        unit = next((u for u in i.iterfind("unit") if text(u, "name") == "0"), None) if i is not None else None
+        lag = bundle(i) if i is not None else ""
+        top = found.get(lag) if lag else i      # what stands in the VLANs and in spanning tree for this port
+        unit = next((u for u in top.iterfind("unit") if text(u, "name") == "0"), None) if top is not None else None
         es = unit.find("family/ethernet-switching") if unit is not None else None
         native, tagged, odd = None, frozenset(), ""
         if es is None:
@@ -148,17 +160,19 @@ def config(root, ports):
         else:
             vids = members(es, names)
             if text(es, "interface-mode") == "trunk":
-                own = number(i, "native-vlan-id")
+                own = number(top, "native-vlan-id")
                 native = own if own and (vids == portcfg.ALL or own in vids) else None
                 tagged = vids if vids == portcfg.ALL else frozenset(vids - {native})
             elif vids == portcfg.ALL or len(vids) > 1:
                 odd = "an access port with several VLANs"
             else:
                 native = min(vids) if vids else 1
-        s = rstp.get(name, rstp.get("all"))
+        if lag and not read_only:
+            odd = f"in the link aggregation {lag}, which the agent does not manage"
+        s = rstp.get(lag or name, rstp.get("all"))
         out[idx] = portcfg.Port(
             enabled=i is None or i.find("disable") is None, name=portcfg.clean_name(text(i, "description")) if i is not None else None,
-            native=native, tagged=tagged, guard=name in guard, odd=odd,
+            native=native, tagged=tagged, guard=(lag or name) in guard, odd=odd,
             # Under MSTP or VSTP spanning tree is not the agent's: both sides then say UniFi's default (fit()).
             edge="auto" if other else "enabled" if s is not None and s.find("edge") is not None else "disabled",
             stp=other is not None or (s is not None and s.find("disable") is None))
@@ -187,6 +201,9 @@ def commands(want, live, root, ports):
             out.append(f'set {top} description "{w.name}"' if w.name else f"delete {top} description")
         if (w.native, w.tagged, w.odd) != (old.native, old.tagged, old.odd):
             i = found.get(name)
+            if i is not None and bundle(i):
+                raise ValueError(f"port {idx} ({name}) is in the link aggregation {bundle(i)}; leave it out of JUNOS_PORTS, "
+                                 "or show the switch with JUNOS_READ_ONLY=1")
             for u in i.iterfind("unit") if i is not None else ():
                 inet = u.find("family/inet")
                 if u.find("family/inet6") is not None or (inet is not None and any(e.tag != "dhcp" for e in inet)):
@@ -254,17 +271,39 @@ def by_port(interfaces, macs, stp, vlans):
             {bare(e, "interface-name"): e for e in stp.iter() if either(e, "port-state", "interface-state")}, learned)
 
 
-def rows(ports, interfaces, macs, stp, vlans):
+def aggregates(ports, ifs, lacp):
+    """({aggregated interface: its member ports' numbers}, {the same: annotate()'s live state}) of the mapped ports. The
+    state is there only where LACP runs: a static aggregation has none."""
+    lags, live = {}, {}
+    for idx, name in enumerate(ports, start=1):
+        ae = next((bare(e, ".") for e in ifs[name].iter("ae-bundle-name")), "") if name in ifs else ""
+        if re.fullmatch(r"ae\d+", ae):
+            lags.setdefault(ae, []).append(idx)
+    for e in lacp.iter("lacp-interface-information"):
+        ae = text(e, "lag-lacp-header/aggregate-name")
+        if ae in lags:
+            carrying = {bare(p, "name") for p in e.iterfind("lag-lacp-protocol")
+                        if "distributing" in text(p, "lacp-mux-state").lower()}
+            live[ae] = {"bundled": {i for i in lags[ae] if ports[i - 1] in carrying}}
+    return lags, live
+
+def rows(ports, interfaces, macs, stp, vlans, lacp=ET.Element("nothing")):
+    """The port table. Junos names an aggregated interface in the MAC table and in spanning tree, never its members: its
+    clients are shown on its lowest port, its spanning-tree state on each."""
     ifs, trees, learned = by_port(interfaces, macs, stp, vlans)
+    lags, live = aggregates(ports, ifs, lacp)
+    ae_of = {i: ae for ae, members in lags.items() for i in members}
     out = []
     for idx, name in enumerate(ports, start=1):
-        i, t = ifs.get(name), trees.get(name)
+        ae = ae_of.get(idx)
+        i, t = ifs.get(name), trees.get(ae or name)
         sfp = name.startswith("xe-") or name.startswith("et-")
         if i is None:   # a cage without a module has no interface at all
             out.append(polled.row(idx, name, False, 0, sfp, **polled.stp_fields(None, None, 0, False, False)))
             continue
         up = text(i, "oper-status") == "up"
-        found = [{"mac": m, "vlan": v, "static": False, "age": 0} for m, v in learned.get(name, [])]
+        found = [{"mac": m, "vlan": v, "static": False, "age": 0} for m, v in
+                 learned.get(name, []) + (learned.get(ae, []) if ae and idx == lags[ae][0] else [])]
         counters = {k: v for k, v in (
             ("rx_bytes", number(i, "traffic-statistics/input-bytes")),
             ("tx_bytes", number(i, "traffic-statistics/output-bytes")),
@@ -279,7 +318,7 @@ def rows(ports, interfaces, macs, stp, vlans):
             ("rx_broadcast", number(i, "ethernet-mac-statistics/input-broadcasts")),
             ("tx_broadcast", number(i, "ethernet-mac-statistics/output-broadcasts")))
             if v is not None}
-        speed = mbps(text(i, "speed")) or (10000 if sfp else 1000)
+        speed = mbps(text(i, "speed")) or mbps(text(i, "ethernet-autonegotiation/local-info/local-link-speed")) or (10000 if sfp else 1000)
         out.append(polled.row(
             idx, name, up, speed, sfp, "half" not in either(i, "duplex", "link-mode").lower(), text(i, "admin-status") != "down",
             found, counters, **(polled.stp_fields(
@@ -289,7 +328,27 @@ def rows(ports, interfaces, macs, stp, vlans):
                 else polled.stp_fields(None, None, 0, False, up))))
         if text(i, "bpdu-error", "none").lower() != "none":   # BPDU guard shut it: UniFi's reason 2 (docs/protocol.md)
             out[-1].update(error_disabled=True, error_disabled_reason=2)
-    return out
+    number_of = {ae: int(ae[2:]) + 1 for ae in lags}     # UniFi counts aggregations from 1, Junos from ae0
+    return annotate(out, {number_of[ae]: m for ae, m in lags.items()}, {number_of[ae]: s for ae, s in live.items()})
+
+def watts(raw):
+    m = re.match(r"\s*([0-9.]+)\s*W", raw)
+    return float(m[1]) if m else 0.0
+
+def power(ports, interfaces, controller):
+    """({UniFi port: PoE readings}, {UniFi port: poe_caps}, the budget in watts)."""
+    found, caps = {}, {}
+    for e in interfaces.iter("interface-information"):
+        name = bare(e, "interface-name")
+        if name not in ports:
+            continue
+        idx, on, kind = ports.index(name) + 1, text(e, "interface-status").upper() == "ON", text(e, "interface-class")
+        found[idx] = {"poe_mode": "off" if text(e, "interface-enabled").lower() == "disabled" else "auto",
+                      "poe_enable": on, "poe_good": on, "poe_class": f"Class {kind}" if on and kind.isdigit() else "Unknown",
+                      "poe_power": f"{watts(text(e, 'interface-power')) if on else 0:.2f}"}
+        plus = "AT" in text(e, "interface-fourpair-enabled").upper() or watts(text(e, "interface-power-limit")) > AF_MOST
+        caps[idx] = backend.POE_8023AF | (backend.POE_8023AT if plus else 0)
+    return found, caps, int(sum(watts(text(c, "controller-maxpower")) for c in controller.iter("controller-information")))
 
 
 def neighbours(root, ports):
@@ -391,8 +450,13 @@ class JunosBackend(PolledBackend):
     read_every = READ_EVERY
 
     def __init__(self, state_dir, mac=None):
+        self.read_only = os.environ.get("JUNOS_READ_ONLY", "0") == "1"
+        if self.read_only:
+            self.features = frozenset({"device-ssh"})
+        self.poe, self._poe, self._caps, self._budget = os.environ.get("JUNOS_POE", "0") == "1", {}, {}, 0
         super().__init__(state_dir, mac, os.environ["JUNOS_HOST"], portcfg.expand_ports(os.environ["JUNOS_PORTS"]),
-                         int(os.environ.get("JUNOS_UPLINK", "0") or 0), os.environ.get("JUNOS_APPLY", "0") == "1",
+                         int(os.environ.get("JUNOS_UPLINK", "0") or 0),
+                         os.environ.get("JUNOS_APPLY", "0") == "1" and not self.read_only,
                          os.environ.get("JUNOS_REPIN", "0") == "1", "JUNOS_REPIN")
         self.port = int(os.environ.get("JUNOS_PORT", "22"))
         self.user, self.password = os.environ["JUNOS_USER"], os.environ["JUNOS_PW"]
@@ -452,15 +516,17 @@ class JunosBackend(PolledBackend):
         return frontports.juniper([text(i, "name") for i in a["interfaces"].iter("physical-interface")], blocks)
 
     def read_state(self):
-        a = self._run(self._get(STATE))
+        a = self._run(self._get({**STATE, **(POE if self.poe else {})}))
+        if self.poe:
+            self._poe, self._caps, self._budget = power(self.ports, a["poe"], a["poe-controller"])
         sys, env = system(a["uptime"], a["engine"])
         self.chassis = own_chassis(a["local"]) or self.chassis
-        return rows(self.ports, a["interfaces"], a["macs"], a["stp"], self._vlans), sys, \
+        return rows(self.ports, a["interfaces"], a["macs"], a["stp"], self._vlans, a["lacp"]), sys, \
             neighbours(a["lldp"], self.ports), env
 
     def read_config(self):
         self._root = self._run(self._get({"config": CONFIG}))["config"]
-        live = config(self._root, self.ports)
+        live = config(self._root, self.ports, self.read_only)
         self._vlans = vlan_table(self._root.find(".//configuration"))
         return live
 
@@ -478,6 +544,23 @@ class JunosBackend(PolledBackend):
             edge = p.edge if p.edge != "auto" else "disabled" if p.tagged or p.native is None else "enabled"
             ports[i] = p._replace(edge=edge if p.stp else "disabled")
         return want._replace(ports=ports)
+
+    # --- PoE, shown only (JUNOS_POE) ----------------------------------------------------------------------------
+    def poe_ports(self):
+        return self._caps
+
+    def poe_budget(self):
+        return self._budget
+
+    def poe_status(self):
+        return self._poe
+
+    def power_cycle(self, port):
+        log.info("power-cycle port %d: not done, PoE is only shown", port)
+
+    def set_poe_mode(self, port, mode):
+        log.info("PoE mode %s on port %d: not done, PoE is only shown", mode, port)
+        return False
 
     # --- commands -----------------------------------------------------------------------------------------------
     async def _clear(self, names):
@@ -502,8 +585,8 @@ class JunosBackend(PolledBackend):
             await s.rpc("<request-reboot/>")
 
     def reboot(self, reply):
-        if not self.allow_reboot:
-            log.info("restart requested: not done (JUNOS_ALLOW_REBOOT=0)")
+        if self.read_only or not self.allow_reboot:
+            log.info("restart requested: not done (%s)", "JUNOS_READ_ONLY=1" if self.read_only else "JUNOS_ALLOW_REBOOT=0")
             return False
         self._run(self._restart())
         log.info("restart requested: %s is restarting", self.host)
@@ -523,6 +606,8 @@ class JunosBackend(PolledBackend):
             os.remove(self._pending_file)
 
     def push(self, want, live):
+        if self.read_only:
+            return False
         try:
             lines = commands(want, live, self._root, self.ports)
         except ValueError as exc:

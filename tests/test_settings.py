@@ -54,7 +54,7 @@ def read_names():
 
 class OtherBackends(unittest.TestCase):
     def test_good(self):
-        for env in (ROUTEROS, JUNOS, HORACO, dict(HORACO, HORACO_UPLINK="9"),
+        for env in (ROUTEROS, JUNOS, dict(JUNOS, JUNOS_READ_ONLY="1", JUNOS_POE="1"), HORACO, dict(HORACO, HORACO_UPLINK="9"),
                     dict(HORACO, HORACO_UPLINK="9", HORACO_APPLY="1", HORACO_PROTECT="3,5-7"), FASTIRON, dict(FASTIRON, FASTIRON_PORTS="1/1/1-48,1/2/1-4"), EDGESWITCH, dict(EDGESWITCH, EDGESWITCH_PORTS="0/1-16"), SG350, dict(SG350, SG350_PORTS="gi1-24,te1/0/1-4"), SNMP, dict(SNMP, SNMP_PORTS="1-24,49"), dict(JUNOS, FIRST_PUSH="hold"), NETGEAR, dict(NETGEAR, NETGEAR_NSDP_APPLY="1", NETGEAR_NSDP_PROTECT="3,5-7", NETGEAR_NSDP_PORT="63322", NETGEAR_NSDP_CLIENT_PORT="63331"), dict(NETGEAR, NETGEAR_NSDP_PW="x" * 19, NETGEAR_NSDP_UPLINK_CHASSIS_MAC="74:83:c2:12:34:56", NETGEAR_NSDP_UPLINK_PORT_ID="Port 2"), MOBILITYEXPRESS):
             self.assertEqual(settings.validate(env), ([], []))
 
@@ -67,6 +67,8 @@ class OtherBackends(unittest.TestCase):
                           (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_APPLY="1"), "ROUTEROS_APPLY"),
                           (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_ALLOW_REBOOT="1"), "ROUTEROS_ALLOW_REBOOT"),
                           (dict(ROUTEROS, ROUTEROS_READ_ONLY="1", ROUTEROS_POE="150"), "ROUTEROS_POE"),
+                          (dict(JUNOS, JUNOS_READ_ONLY="1", JUNOS_APPLY="1"), "JUNOS_APPLY"),
+                          (dict(JUNOS, JUNOS_READ_ONLY="1", JUNOS_ALLOW_REBOOT="1"), "JUNOS_ALLOW_REBOOT"),
                           (dict(JUNOS, JUNOS_UPLINK="29"), "JUNOS_UPLINK"), (dict(SNMP, SNMP_PORTS="24-1"), "SNMP_PORTS"),
                           (dict(SNMP, SNMP_PORTS="ge1"), "SNMP_PORTS"),
                           (dict(FASTIRON, FASTIRON_PORTS="ge1"), "FASTIRON_PORTS"),

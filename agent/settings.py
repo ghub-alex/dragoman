@@ -544,6 +544,10 @@ SPEC = [
             "Port map, UniFi port 1 first, e.g. `ge-0/0/0-23,xe-0/1/0-1`. Left out: the ports the switch says it has "
             "(`docs/setup.md`, \"What dragoman finds itself\").", required=True, found="found on the switch"),
     Setting("JUNOS_APPLY", "0", "junos", flag, "`1` applies the translated config; `0` only logs what differs."),
+    Setting("JUNOS_READ_ONLY", "0", "junos", flag,
+            "`1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged."),
+    Setting("JUNOS_POE", "0", "junos", flag,
+            "`1` shows PoE. UniFi then also offers PoE Off and Power Cycle, which do nothing (`docs/junos.md`, \"PoE\")."),
     Setting("JUNOS_UPLINK", None, "junos", integer(0),
             "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be).", empty_ok=True),
     Setting("JUNOS_ROLLBACK", "2", "junos", integer(1, 60),
@@ -853,6 +857,10 @@ def validate(env):
                 errors.append(f"{name}=1: not possible with ROUTEROS_READ_ONLY=1")
         if int(env.get("ROUTEROS_POE") or 0):
             errors.append(f"ROUTEROS_POE={env['ROUTEROS_POE']}: not possible with ROUTEROS_READ_ONLY=1")
+    if backend == "junos" and env.get("JUNOS_READ_ONLY") == "1":
+        for name in ("JUNOS_APPLY", "JUNOS_ALLOW_REBOOT"):
+            if env.get(name) == "1":
+                errors.append(f"{name}=1: not possible with JUNOS_READ_ONLY=1")
     if backend in ("swos", "swos_full") and env.get("SWOS_APPLY") == "1" and not int(env.get("SWOS_UPLINK") or 0):
         errors.append("SWOS_UPLINK: required with SWOS_APPLY=1 (nothing on SwOS undoes a change that cuts the agent off)")
     if backend == "tplink" and env.get("TPLINK_READ_ONLY") == "1" and env.get("TPLINK_APPLY") == "1":
