@@ -245,6 +245,8 @@ the two differ or when the code reads a variable that is not in it.
 | `JUNOS_PW` | required | junos | Its password. Keep it in an env file. |
 | `JUNOS_PORTS` | required | junos | Port map, UniFi port 1 first, e.g. `ge-0/0/0-23,xe-0/1/0-1`. |
 | `JUNOS_APPLY` | `0` | junos | `1` applies the translated config; `0` only logs what differs. |
+| `JUNOS_READ_ONLY` | `0` | junos | `1` only shows the switch: the controller is offered no VLANs, and its config is compared and logged. |
+| `JUNOS_POE` | `0` | junos | `1` shows PoE. UniFi then also offers PoE Off and Power Cycle, which do nothing (`docs/junos.md`, "PoE"). |
 | `JUNOS_UPLINK` | unset | junos | UniFi port number of the uplink (unset or `0`: the port the agent takes it to be). |
 | `JUNOS_ROLLBACK` | `2` | junos | Minutes after which Junos undoes a commit the agent has not confirmed (`docs/junos.md`, "Applying"). |
 | `JUNOS_ALLOW_REBOOT` | `0` | junos | `1` lets the controller's Restart restart the switch. |

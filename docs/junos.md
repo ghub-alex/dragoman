@@ -36,6 +36,9 @@ port can cut off its own access.
 `ge-0/0/0` is UniFi port 1. The other settings are in `docs/deploy.md`. With `JUNOS_APPLY=0` the agent logs what it would
 change and changes nothing. Set `1` once that is what you expect.
 
+With `JUNOS_READ_ONLY=1` the agent only ever shows the switch, whatever `JUNOS_APPLY` says: UniFi is not offered VLANs or
+spanning tree, and Reset Stats and Restart do nothing.
+
 After an adoption the controller's first config is held until it matches the switch, and with `CONTROLLER_URL` set the
 agent writes the switch's port settings into the controller so that it does (`docs/seed.md`). A port that is on but in no
 VLAN has no equivalent in UniFi and must be set by hand on one side.
@@ -69,6 +72,17 @@ the port: the change is then not confirmed, and Junos undoes it.
 Not translated, and logged where the controller asks for it: forced speed, link aggregation, mirroring, spanning
 tree off altogether. Not claimed, so the controller does not offer them: PoE, isolation, storm control, IGMP and DHCP
 snooping, egress limits, 802.1X, routing, ACLs.
+
+## PoE
+
+`JUNOS_POE=1` shows each port's PoE state, class and watts, and the switch's budget. UniFi then also offers PoE Off and Power
+Cycle, and cannot leave them out. **They do nothing**: that is why it is off by default.
+
+## Link aggregation
+
+An aggregated interface (`ae0`) is shown on its member ports, with what LACP says of each: `ae0` is UniFi's aggregation 1.
+Its clients are on its lowest port, its VLANs and spanning-tree state on every member. It is never changed: unless
+`JUNOS_READ_ONLY=1`, a config for a member port is not applied, so leave those ports out of `JUNOS_PORTS`.
 
 ## Applying
 
